@@ -61,6 +61,7 @@ apply "$root/patches/wine-hotfixes/pending/ntdll-trace-native-syscalls-on-the-sy
 apply "$root/patches/wine-hotfixes/pending/ntdll-server-run-private-timers-in-their-process.patch"
 apply "$root/patches/wine-hotfixes/pending/server-flush-registry-files-before-renaming.patch"
 apply "$root/patches/wine-hotfixes/pending/kernelbase-report-an-x64-system-to-x64-programs-on-arm64.patch"
+apply "$root/patches/wine-hotfixes/pending/wow64-name-the-module-that-failed-to-load.patch"
 if [ -f "$root/FEX/CMakeLists.txt" ]; then
   bash "$root/patches/fex/apply.sh" "$root/FEX" "$(cat "$root/patches/fex/release")"
 fi
