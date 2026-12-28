@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: maxjivi05 <maxjividen@gmail.com>
+Date: Mon, 28 Dec 2026 10:00:00 -0500
+Subject: [PATCH] ntdll: Refuse APCs with callback data on ARM64.
+
+With QUEUE_USER_APC_CALLBACK_DATA_CONTEXT the callback expects a pointer to
+APC_CALLBACK_DATA. Only the x86-64 dispatcher provides it. On ARM64 the call
+succeeded and the callback received the bare parameter, so a program that
+followed it crashed.
+
+Report the flag as not supported. Programs probe for it and have another way,
+as they need on Windows versions without it.
+---
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -2045,6 +2045,10 @@
+ 
+     TRACE( "%p %p %#x %p %p %p %p.\n", handle, reserve_handle, flags, func, (void *)arg1, (void *)arg2, (void *)arg3 );
+ 
++#ifdef __aarch64__
++    if (flags & QUEUE_USER_APC_CALLBACK_DATA_CONTEXT) return STATUS_NOT_SUPPORTED;
++#endif
++
+     SERVER_START_REQ( queue_apc )
+     {
+         req->handle = wine_server_obj_handle( handle );
+-- 
+2.51.0
