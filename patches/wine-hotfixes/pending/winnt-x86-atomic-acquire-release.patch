@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kimchi <114631102+K11MCH1@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:25:00 +0900
+Subject: [PATCH] include: Emit hardware barriers for x86 ReadAcquire,
+ WriteRelease, and MemoryBarrier.
+
+On x86 and x86-64 builds, ReadAcquire* and WriteRelease* emitted only a
+compiler barrier, assuming hardware TSO, while MemoryBarrier() emitted
+lock or [sp], 0. DroidDeck-Proton's i386 and x86-64 PE binaries run on
+ARM64 under FEX, where FEX_TSOENABLED=0 lowers plain loads and stores
+without acquire or release ordering and lowers lock or [sp], 0 to an
+atomic RMW on the stack rather than dmb sy. That left ntdll's futex
+queue spin_unlock(), futex entry recycling, RtlBarrier(),
+RtlRunOnceExecuteOnce(), LFH bin activation, and kernelbase's overlapped
+I/O status polling unordered, causing lost wakeups and 5 s critical
+section timeouts.
+
+Emit lfence after x86 acquire loads (lowered by FEX to dmb ld), atomic
+exchange / cmpxchg8b for x86 release stores (lowered by FEX to ldswpal /
+caspal), and mfence for x86 MemoryBarrier() (lowered by FEX to dmb sy),
+and use SSE2 movq for 64-bit i386 GCC volatile loads and stores when
+available so FEX_X87REDUCEDPRECISION=1 cannot round 64-bit integer bits.
+---
+diff --git a/include/winnt.h b/include/winnt.h
+index 92b10d3db3..1d81c161f5 100644
+--- a/include/winnt.h
++++ b/include/winnt.h
+@@ -7493,8 +7493,12 @@ static FORCEINLINE __int64 InterlockedAdd64( __int64 volatile *dest, __int64 val
+ 
+ static FORCEINLINE void MemoryBarrier(void)
+ {
++#ifdef __clang__
++    __asm__ __volatile__( "mfence" ::: "memory" );
++#else
+     LONG dummy;
+     InterlockedOr(&dummy, 0);
++#endif
+ }
+ 
+ #elif defined(__aarch64__) || defined(__arm64ec__)
+@@ -7517,12 +7521,18 @@ static FORCEINLINE void MemoryBarrier(void)
+ 
+ #elif defined(__x86_64__)
+ 
++#ifndef __clang__
+ #pragma intrinsic(__faststorefence)
+ void __faststorefence(void);
++#endif
+ 
+ static FORCEINLINE void MemoryBarrier(void)
+ {
++#ifdef __clang__
++    __asm__ __volatile__( "mfence" ::: "memory" );
++#else
+     __faststorefence();
++#endif
+ }
+ 
+ #elif defined(__arm__)
+@@ -7559,10 +7569,17 @@ void _ReadWriteBarrier(void);
+ #endif  /* defined(__i386__) || defined(__x86_64__) */
+ 
+ #if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
++#ifdef __clang__
++static void __wine_memory_barrier_acq(void) { __asm__ __volatile__( "lfence" ::: "memory" ); }
++#else
+ #pragma warning(suppress:4996)
+-static void __wine_memory_barrier_acq_rel(void) { _ReadWriteBarrier(); }
++static void __wine_memory_barrier_acq(void) { _ReadWriteBarrier(); }
++#pragma warning(suppress:4996)
++static void __wine_memory_barrier_rel(void) { _ReadWriteBarrier(); }
++#endif
+ #elif defined(__arm__)
+-static void __wine_memory_barrier_acq_rel(void) { __dmb(_ARM_BARRIER_ISH); }
++static void __wine_memory_barrier_acq(void) { __dmb(_ARM_BARRIER_ISH); }
++static void __wine_memory_barrier_rel(void) { __dmb(_ARM_BARRIER_ISH); }
+ #endif
+ 
+ static FORCEINLINE CHAR ReadAcquire8( CHAR const volatile *src )
+@@ -7575,7 +7592,7 @@ static FORCEINLINE CHAR ReadAcquire8( CHAR const volatile *src )
+ #endif
+ #else
+     CHAR value = ReadNoFence8( src );
+-    __wine_memory_barrier_acq_rel();
++    __wine_memory_barrier_acq();
+     return value;
+ #endif
+ }
+@@ -7590,7 +7607,7 @@ static FORCEINLINE SHORT ReadAcquire16( SHORT const volatile *src )
+ #endif
+ #else
+     SHORT value = ReadNoFence16( src );
+-    __wine_memory_barrier_acq_rel();
++    __wine_memory_barrier_acq();
+     return value;
+ #endif
+ }
+@@ -7605,7 +7622,7 @@ static FORCEINLINE LONG ReadAcquire( LONG const volatile *src )
+ #endif
+ #else
+     LONG value = ReadNoFence( src );
+-    __wine_memory_barrier_acq_rel();
++    __wine_memory_barrier_acq();
+     return value;
+ #endif
+ }
+@@ -7620,7 +7637,7 @@ static FORCEINLINE LONG64 ReadAcquire64( LONG64 const volatile *src )
+ #endif
+ #else
+     LONG64 value = ReadNoFence64( src );
+-    __wine_memory_barrier_acq_rel();
++    __wine_memory_barrier_acq();
+     return value;
+ #endif
+ }
+@@ -7633,8 +7650,10 @@ static FORCEINLINE void WriteRelease8( CHAR volatile *dest, CHAR value )
+ #else
+     __stlr8( (unsigned __int8 volatile *)dest, (unsigned __int8)value );
+ #endif
++#elif defined(__clang__) && (defined(__i386__) || defined(__x86_64__))
++    (void)__atomic_exchange_n( dest, value, __ATOMIC_SEQ_CST );
+ #else
+-    __wine_memory_barrier_acq_rel();
++    __wine_memory_barrier_rel();
+     WriteNoFence8( dest, value );
+ #endif
+ }
+@@ -7647,8 +7666,10 @@ static FORCEINLINE void WriteRelease16( SHORT volatile *dest, SHORT value )
+ #else
+     __stlr16( (unsigned __int16 volatile *)dest, (unsigned __int16)value );
+ #endif
++#elif defined(__clang__) && (defined(__i386__) || defined(__x86_64__))
++    (void)__atomic_exchange_n( dest, value, __ATOMIC_SEQ_CST );
+ #else
+-    __wine_memory_barrier_acq_rel();
++    __wine_memory_barrier_rel();
+     WriteNoFence16( dest, value );
+ #endif
+ }
+@@ -7661,8 +7682,10 @@ static FORCEINLINE void WriteRelease( LONG volatile *dest, LONG value )
+ #else
+     __stlr32( (unsigned __int32 volatile *)dest, (unsigned __int32)value );
+ #endif
++#elif defined(__clang__) && (defined(__i386__) || defined(__x86_64__))
++    (void)__atomic_exchange_n( dest, value, __ATOMIC_SEQ_CST );
+ #else
+-    __wine_memory_barrier_acq_rel();
++    __wine_memory_barrier_rel();
+     WriteNoFence( dest, value );
+ #endif
+ }
+@@ -7675,8 +7698,13 @@ static FORCEINLINE void WriteRelease64( LONG64 volatile *dest, LONG64 value )
+ #else
+     __stlr64( (unsigned __int64 volatile *)dest, (unsigned __int64)value );
+ #endif
++#elif defined(__clang__) && defined(__x86_64__)
++    (void)__atomic_exchange_n( dest, value, __ATOMIC_SEQ_CST );
++#elif defined(__clang__) && defined(__i386__)
++    LONG64 prev;
++    do prev = *dest; while (_InterlockedCompareExchange64( dest, value, prev ) != prev);
+ #else
+-    __wine_memory_barrier_acq_rel();
++    __wine_memory_barrier_rel();
+     WriteNoFence64( dest, value );
+ #endif
+ }
+@@ -7911,7 +7939,11 @@ static FORCEINLINE LONGLONG WINAPI InterlockedXor64( LONGLONG volatile *dest, LO
+ 
+ static FORCEINLINE void MemoryBarrier(void)
+ {
++#if (defined(__x86_64__) && !defined(__arm64ec__)) || defined(__i386__)
++    __asm__ __volatile__( "mfence" ::: "memory" );
++#else
+     __sync_synchronize();
++#endif
+ }
+ 
+ #if defined(__arm__) || defined(__aarch64__)
+@@ -8015,11 +8047,15 @@ static FORCEINLINE LONGLONG WINAPI InterlockedXorRelease64( LONGLONG volatile *d
+ 
+ #endif  /* defined(__arm__) || defined(__aarch64__) */
+ 
+-#if defined(__x86_64__) || defined(__i386__)
++#if (defined(__x86_64__) && !defined(__arm64ec__)) || defined(__i386__)
+ /* On x86, Support old GCC with either no or buggy (GCC BZ#81316) __atomic_* support */
+-#define __WINE_ATOMIC_LOAD_ACQUIRE(ptr, ret) do { C_ASSERT(sizeof(*(ptr)) <= sizeof(void *)); *(ret) = *(ptr); __asm__ __volatile__( "" ::: "memory" ); } while (0)
++#define __WINE_ATOMIC_LOAD_ACQUIRE(ptr, ret) do { C_ASSERT(sizeof(*(ptr)) <= sizeof(void *)); *(ret) = *(ptr); __asm__ __volatile__( "lfence" ::: "memory" ); } while (0)
+ #define __WINE_ATOMIC_LOAD_RELAXED(ptr, ret) do { C_ASSERT(sizeof(*(ptr)) <= sizeof(void *)); *(ret) = *(ptr); } while (0)
+-#define __WINE_ATOMIC_STORE_RELEASE(ptr, val) do { C_ASSERT(sizeof(*(ptr)) <= sizeof(void *)); __asm__ __volatile__( "" ::: "memory" ); *(ptr) = *(val); } while (0)
++#if defined(__clang__) || (__GNUC__ > 4) || ((__GNUC__ == 4) && (__GNUC_MINOR__ >= 7))
++#define __WINE_ATOMIC_STORE_RELEASE(ptr, val) do { C_ASSERT(sizeof(*(ptr)) <= sizeof(void *)); (void)__atomic_exchange_n( (ptr), *(val), __ATOMIC_SEQ_CST ); } while (0)
++#else
++#define __WINE_ATOMIC_STORE_RELEASE(ptr, val) do { C_ASSERT(sizeof(*(ptr)) <= sizeof(void *)); __asm__ __volatile__( "mfence" ::: "memory" ); *(ptr) = *(val); } while (0)
++#endif
+ #define __WINE_ATOMIC_STORE_RELAXED(ptr, val) do { C_ASSERT(sizeof(*(ptr)) <= sizeof(void *)); *(ptr) = *(val); } while (0)
+ #else
+ #define __WINE_ATOMIC_LOAD_ACQUIRE(ptr, ret) __atomic_load(ptr, ret, __ATOMIC_ACQUIRE)
+@@ -8053,7 +8089,11 @@ static FORCEINLINE LONG64 ReadAcquire64( LONG64 const volatile *src )
+ {
+     LONG64 value;
+ #ifdef __i386__
+-    __asm__ __volatile__( "fildq %1\n\tfistpq %0" : "=m" (value) : "m" (*src) : "memory", "st" );
++#ifdef __SSE2__
++    __asm__ __volatile__( "movq %1, %%xmm0\n\tmovq %%xmm0, %0\n\tlfence" : "=m" (value) : "m" (*src) : "memory", "xmm0" );
++#else
++    __asm__ __volatile__( "fildq %1\n\tfistpq %0\n\tlfence" : "=m" (value) : "m" (*src) : "memory", "st" );
++#endif
+ #else
+     __WINE_ATOMIC_LOAD_ACQUIRE( src, &value );
+ #endif
+@@ -8085,7 +8125,11 @@ static FORCEINLINE LONG64 ReadNoFence64( LONG64 const volatile *src )
+ {
+     LONG64 value;
+ #ifdef __i386__
++#ifdef __SSE2__
++    __asm__ __volatile__( "movq %1, %%xmm0\n\tmovq %%xmm0, %0" : "=m" (value) : "m" (*src) : "memory", "xmm0" );
++#else
+     __asm__ __volatile__( "fildq %1\n\tfistpq %0" : "=m" (value) : "m" (*src) : "memory", "st" );
++#endif
+ #else
+     __WINE_ATOMIC_LOAD_RELAXED( src, &value );
+ #endif
+@@ -8110,7 +8154,8 @@ static FORCEINLINE void WriteRelease( LONG volatile *dest, LONG value )
+ static FORCEINLINE void WriteRelease64( LONG64 volatile *dest, LONG64 value )
+ {
+ #ifdef __i386__
+-    __asm__ __volatile__( "fildq %1\n\tfistpq %0" : "=m" (*dest) : "m" (value) : "memory", "st" );
++    LONG64 prev;
++    do prev = *dest; while (InterlockedCompareExchange64( dest, value, prev ) != prev);
+ #else
+     __WINE_ATOMIC_STORE_RELEASE( dest, &value );
+ #endif
+@@ -8134,7 +8179,11 @@ static FORCEINLINE void WriteNoFence( LONG volatile *dest, LONG value )
+ static FORCEINLINE void WriteNoFence64( LONG64 volatile *dest, LONG64 value )
+ {
+ #ifdef __i386__
++#ifdef __SSE2__
++    __asm__ __volatile__( "movq %1, %%xmm0\n\tmovq %%xmm0, %0" : "=m" (*dest) : "m" (value) : "memory", "xmm0" );
++#else
+     __asm__ __volatile__( "fildq %1\n\tfistpq %0" : "=m" (*dest) : "m" (value) : "memory", "st" );
++#endif
+ #else
+     __WINE_ATOMIC_STORE_RELAXED( dest, &value );
+ #endif
+-- 
+2.51.0

@@ -345,6 +345,10 @@ jobs:
           has dlls/msi/package.c "RtlWow64GetProcessMachines( GetCurrentProcess(), &proc_machine, &native_machine );"
           has dlls/wow64/syscall.c "ERR( \"failed to load %ls: %lx\\n\", path, status );"
           has dlls/ntdll/unix/thread.c "if (flags & QUEUE_USER_APC_CALLBACK_DATA_CONTEXT) return STATUS_NOT_SUPPORTED;"
+          has include/winnt.h "(void)__atomic_exchange_n( dest, value, __ATOMIC_SEQ_CST );" 4
+          has include/winnt.h "(void)__atomic_exchange_n( (ptr), *(val), __ATOMIC_SEQ_CST );"
+          has include/winnt.h '__asm__ __volatile__( "lfence" ::: "memory" );' 2
+          has include/winnt.h '__asm__ __volatile__( "mfence" ::: "memory" );' 4
           exit $fail
 
   verify:
